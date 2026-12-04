@@ -1,0 +1,398 @@
+# Fan remote bridge
+# Seeed XIAO ESP32-C6 + CC1101 radio, pretending to be your ceiling fans' RF
+# remotes, talking to Home Assistant over Thread.
+#
+# Three stages, all in this one file (flash it once by USB, then update it
+# wirelessly from the ESPHome Device Builder):
+#   1. TRAIN   "Capture Raw" on, press one remote button a few times, copy the
+#              logs, run tools/analyze.py, paste its numbers into the protocol
+#              block below, install wirelessly.
+#   2. LEARN   "Learn Remotes" on, press each button on each remote near the
+#              bridge. Codes appear in "Last Remote Code".
+#   3. USE     Paste each code into the "Your fans" block, install wirelessly.
+#              "Test Code" + "Send Test Code" let you try any code first.
+#
+# Wiring (XIAO pin -> CC1101 pin; pin 1 is the square pad)
+#   GND        -> 1 GND
+#   3V3        -> 2 VCC
+#   D0  GPIO0  -> 3 GDO0   (transmit)
+#   D3  GPIO21 -> 4 CSN
+#   D8  GPIO19 -> 5 SCK
+#   D10 GPIO18 -> 6 MOSI
+#   D9  GPIO20 -> 7 MISO
+#   D1  GPIO1  -> 8 GDO2   (receive)
+
+substitutions:
+  name: fan-remote-bridge          # pick the final name now; renaming later is painful
+  friendly_name: Fan Remote Bridge
+
+  # Radio frequency: the one printed on your remote, or look its FCC ID up on
+  # fccid.io. Many US fan remotes are 303.9 or 315 MHz, which needs a CC1101
+  # module made for that band, not a 433 MHz one.
+  rf_frequency: 433.92MHz
+
+  # --- Protocol: paste the output of tools/analyze.py here ---------------
+  # These defaults are a Hunter remote (FCC ID IN2TX45), as a worked example.
+  # Times in microseconds.
+  preamble_pulses: "12"    # short highs before the sync gap (1 = no preamble)
+  preamble_high: "385"
+  preamble_low: "385"
+  sync_low: "4920"         # the long gap right before the data
+  bit_count: "65"
+  zero_high: "400"         # a 0 bit: short high, long low
+  zero_low: "760"
+  one_high: "790"          # a 1 bit: long high, short low
+  one_low: "370"
+  trailer_high: "410"      # one pulse after the data (0 = none)
+  send_repeats: "4"        # how many times each press is sent
+  send_gap: 15ms           # gap between those repeats
+  rx_idle: 10ms            # a gap this long ends a received frame
+
+  # --- Your fans: paste codes from "Last Remote Code" ---------------------
+  # Empty codes do nothing (sending one just logs a warning).
+  # To add a fan, copy every block marked "fan1" and rename fan1 -> fan2.
+  fan1_name: "Fan 1"
+  fan1_light: ""
+  fan1_power: ""
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-c6-devkitm-1   # 4 MB flash, matches the XIAO C6
+  variant: esp32c6
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+
+# --- Thread (no Wi-Fi). Needs a Thread border router in Home Assistant. ---
+# No Thread? Delete these two blocks and add a normal `wifi:` block instead.
+network:
+  enable_ipv6: true
+
+openthread:
+  tlv: !secret thread_tlv     # HA > Settings > Thread > your network > (i)
+
+switch:
+  # The XIAO C6's own antenna switch: both LOW = onboard ceramic antenna.
+  - platform: gpio
+    pin: GPIO3
+    id: rf_switch_enable
+    restore_mode: ALWAYS_OFF
+    internal: true
+  - platform: gpio
+    pin: GPIO14
+    id: antenna_select
+    restore_mode: ALWAYS_OFF
+    internal: true
+
+  # Stage 1: log every frame the radio hears, for tools/analyze.py.
+  - platform: template
+    id: capture_mode
+    name: "Capture Raw"
+    icon: mdi:record-rec
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - script.execute: capture_timeout
+    turn_off_action:
+      - script.stop: capture_timeout
+
+  # Stage 2: report every remote code heard 3 times in one press.
+  - platform: template
+    id: learn_mode
+    name: "Learn Remotes"
+    icon: mdi:remote
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - script.execute: learn_timeout
+    turn_off_action:
+      - script.stop: learn_timeout
+
+spi:
+  clk_pin: GPIO19
+  miso_pin: GPIO20
+  mosi_pin: GPIO18
+
+cc1101:
+  cs_pin: GPIO21
+  frequency: ${rf_frequency}
+  modulation_type: ASK/OOK
+
+remote_transmitter:
+  pin: GPIO0                  # GDO0
+  carrier_duty_percent: 100%
+  on_transmit:
+    then:
+      - cc1101.begin_tx
+  on_complete:
+    then:
+      - cc1101.begin_rx
+
+remote_receiver:
+  pin: GPIO1                  # GDO2
+  filter: 100us
+  idle: ${rx_idle}
+  tolerance: 25%
+  # Other 433 MHz gadgets (weather sensors, doorbells, car fobs) talk all the
+  # time. A frame only counts if it has the sync gap, enough preamble, exactly
+  # bit_count clean bits and the trailer, all within 35 % of the protocol
+  # numbers. tools/analyze.py decode_frames() is a copy of this; keep them equal.
+  on_raw:
+    then:
+      - lambda: |-
+          const int n = x.size();
+          if (id(capture_mode).state && n >= 16) {
+            std::string out = "Received Raw: ";
+            for (int k = 0; k < n; k++) {
+              out += std::to_string(x[k]);
+              if (k + 1 < n) out += ", ";
+              if (out.size() > 180 && k + 1 < n) {
+                ESP_LOGI("capture", "%s", out.c_str());
+                out = "  ";
+              }
+            }
+            ESP_LOGI("capture", "%s", out.c_str());
+          }
+
+          auto near = [](int32_t v, int32_t want) {
+            return want > 0 && v * 100 > want * 65 && v * 100 < want * 135;
+          };
+          const int PP = ${preamble_pulses}, PH = ${preamble_high}, PL = ${preamble_low};
+          const int SYNC = ${sync_low}, NBITS = ${bit_count}, TR = ${trailer_high};
+          const int ZH = ${zero_high}, ZL = ${zero_low}, OH = ${one_high}, OL = ${one_low};
+
+          int s = 0;
+          while (s < n) {
+            if (!(x[s] < 0 && near(-x[s], SYNC))) { s++; continue; }
+            int pre = 0;
+            if (s >= 1 && near(x[s - 1], PH)) {
+              pre = 1;
+              for (int j = s - 2; j >= 1 && near(-x[j], PL) && near(x[j - 1], PH); j -= 2) pre++;
+            }
+            if (pre < PP * 2 / 3) { s++; continue; }
+            std::string bits;
+            int i = s + 1;
+            bool ok = true;
+            while ((int) bits.size() < NBITS) {
+              if (i + 1 < n) {
+                int32_t h = x[i], l = -x[i + 1];
+                if (near(h, ZH) && near(l, ZL)) bits += '0';
+                else if (near(h, OH) && near(l, OL)) bits += '1';
+                else { ok = false; break; }
+                i += 2;
+              } else if (i < n && TR == 0 && (int) bits.size() == NBITS - 1) {
+                // Last bit of the last frame: its low gap became the idle timeout.
+                if (near(x[i], ZH)) bits += '0';
+                else if (near(x[i], OH)) bits += '1';
+                else { ok = false; break; }
+                i += 1;
+              } else { ok = false; break; }
+            }
+            if (ok && TR > 0) ok = i < n && near(x[i], TR);
+            if (!ok) { s++; continue; }
+            s = i;
+
+            // One real frame decoded: bits.
+            uint32_t now = millis();
+
+            // fan1: keep the light's assumed state in sync with its real remote.
+            if (bits == "${fan1_light}") {
+              if (id(fan1_press_frames) == 0) id(fan1_press_start) = now;
+              id(fan1_press_frames) += 1;
+              id(fan1_press_last) = now;
+            }
+
+            if (id(learn_mode).state) {
+              // A real press repeats its code. Count repeats; a new code or a
+              // 500 ms gap starts over. 3 in a row = a real button.
+              if (bits != id(learn_code) || now - id(learn_last) > 500) {
+                id(learn_code) = bits;
+                id(learn_frames) = 0;
+              }
+              id(learn_frames) += 1;
+              id(learn_last) = now;
+              if (id(learn_frames) == 3) {
+                ESP_LOGI("learn", "Heard %s", bits.c_str());
+                id(last_remote_code).publish_state(bits);
+                id(test_code).make_call().set_value(bits).perform();
+              }
+            }
+          }
+
+globals:
+  - id: learn_code
+    type: std::string
+  - id: learn_frames
+    type: int
+    initial_value: "0"
+  - id: learn_last
+    type: uint32_t
+    initial_value: "0"
+  # fan1
+  - id: fan1_light_on
+    type: bool
+    restore_value: true
+    initial_value: "false"
+  - id: fan1_press_frames
+    type: int
+    initial_value: "0"
+  - id: fan1_press_start
+    type: uint32_t
+    initial_value: "0"
+  - id: fan1_press_last
+    type: uint32_t
+    initial_value: "0"
+
+script:
+  # Send one code: preamble, sync, bits, trailer, repeated. Same frame as
+  # tools/analyze.py to_raw().
+  - id: send_code
+    mode: queued
+    parameters:
+      bits: string
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return (int) bits.size() == ${bit_count} &&
+                     bits.find_first_not_of("01") == std::string::npos;
+          then:
+            - remote_transmitter.transmit_raw:
+                code: !lambda |-
+                  std::vector<int32_t> code;
+                  const int PP = ${preamble_pulses} > 1 ? ${preamble_pulses} : 1;
+                  for (int k = 0; k < PP; k++) {
+                    code.push_back(${preamble_high});
+                    code.push_back(k < PP - 1 ? -${preamble_low} : -${sync_low});
+                  }
+                  for (char b : bits) {
+                    if (b == '1') { code.push_back(${one_high}); code.push_back(-${one_low}); }
+                    else { code.push_back(${zero_high}); code.push_back(-${zero_low}); }
+                  }
+                  if (${trailer_high} > 0) code.push_back(${trailer_high});
+                  return code;
+                repeat:
+                  times: ${send_repeats}
+                  wait_time: ${send_gap}
+          else:
+            - logger.log:
+                level: WARN
+                format: "Not sent: a code must be exactly ${bit_count} characters of 0 and 1"
+  - id: capture_timeout
+    mode: restart
+    then:
+      - delay: 5min
+      - switch.turn_off: capture_mode
+  - id: learn_timeout
+    mode: restart
+    then:
+      - delay: 5min
+      - switch.turn_off: learn_mode
+
+interval:
+  # fan1: once its remote goes quiet, decide what the press was.
+  # Short = toggle. Held over 1.2 s = a dimming hold on remotes that dim that
+  # way, so the light stays on.
+  - interval: 200ms
+    then:
+      - lambda: |-
+          if (id(fan1_press_frames) == 0) return;
+          uint32_t now = millis();
+          if (now - id(fan1_press_last) < 500) return;
+          uint32_t held = id(fan1_press_last) - id(fan1_press_start);
+          id(fan1_press_frames) = 0;
+          if (held > 1200) return;
+          id(fan1_light_on) = !id(fan1_light_on);
+          auto call = id(fan1_light).make_call();
+          call.set_state(id(fan1_light_on));
+          call.perform();
+
+output:
+  # fan1: the RF light command is a toggle, so only send when the state changes.
+  - platform: template
+    id: fan1_light_output
+    type: binary
+    write_action:
+      - if:
+          condition:
+            lambda: "return state != id(fan1_light_on);"
+          then:
+            - lambda: "id(fan1_light_on) = state;"
+            - script.execute:
+                id: send_code
+                bits: "${fan1_light}"
+
+light:
+  # fan1. State is assumed (the fan can't report back).
+  - platform: binary
+    id: fan1_light
+    name: "${fan1_name} Light"
+    output: fan1_light_output
+    restore_mode: RESTORE_DEFAULT_OFF
+
+# The XIAO's BOOT button toggles fan1's light: handy to fix a drifted state.
+binary_sensor:
+  - platform: gpio
+    id: boot_button
+    internal: true
+    pin:
+      number: GPIO9
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    on_press:
+      - light.toggle: fan1_light
+
+text_sensor:
+  - platform: openthread_info
+    ip_address:
+      name: "Thread IP Address"
+  - platform: template
+    id: last_remote_code
+    name: "Last Remote Code"
+    icon: mdi:remote
+    entity_category: diagnostic
+
+text:
+  - platform: template
+    id: test_code
+    name: "Test Code"
+    icon: mdi:form-textbox
+    entity_category: config
+    mode: text
+    optimistic: true
+    min_length: 0
+    max_length: 128
+
+button:
+  - platform: template
+    name: "Send Test Code"
+    icon: mdi:send
+    entity_category: config
+    on_press:
+      - script.execute:
+          id: send_code
+          bits: !lambda "return id(test_code).state;"
+  # fan1: one button per remote button you want in Home Assistant.
+  - platform: template
+    name: "${fan1_name} Power"
+    icon: mdi:fan
+    on_press:
+      - script.execute:
+          id: send_code
+          bits: "${fan1_power}"
